@@ -6,7 +6,7 @@
 在 phylo/ 目录下运行：
     python scripts/12_build_gene_tree.py
 
-默认输入 data/gene_tree/PDI Tree.txt，默认结果 results/gene_tree/PDI/。
+默认输入 data/gene_tree/PDI_Tree.txt，默认结果 results/gene_tree/PDI_Tree/。
 只允许在顶部修改参数；不接收任何脚本命令行参数。每次分析自动生成中文 README.md。
 无需 Snakemake、OrthoFinder、严格 SCO 筛选或超矩阵拼接。
 不按物种折叠、不自动删除家族成员；序列名称冲突时唯一化并记录。
@@ -34,10 +34,12 @@ from pathlib import Path
 
 # =========================== 用户参数区 ===========================
 # 路径相对于 phylo/，也支持绝对路径；输入支持 .fa/.faa/.fasta/.txt。
-INPUT_FASTA = "data/gene_tree/PDI Tree.txt"  # 输入蛋白质 FASTA
+INPUT_FASTA = "data/gene_tree/PDI_Tree.txt"  # 输入蛋白质 FASTA
 OUTPUT_ROOT = "results/gene_tree"  # 结果根目录
-RUN_NAME = "PDI"                  # 留空时由输入文件名自动生成
-THREADS = 30                       # 外部软件线程数
+RUN_NAME = "PDI_Tree"             # 留空时由输入文件名自动生成
+MAFFT_THREADS = 30                 # MAFFT 计算线程数
+MAFFT_ITER_THREADS = 0             # 迭代优化线程数；0 = 禁用该阶段多线程，提高可重复性
+IQTREE_THREADS = 8                 # IQ-TREE 建树线程数
 QC_ONLY = False                   # True = 仅检查输入，输出到 <RUN_NAME>_qc
 
 MAFFT_BIN = "mafft"
@@ -431,7 +433,9 @@ def write_readme(outdir, name, manifest):
     table([(key, v["version"], v["path"]) for key, v in manifest["software"].items()],
           ("软件", "实际检测版本", "可执行文件"))
     lines.extend(["未列出的软件尚未检测或本次模式不需要；unknown 表示未能获取版本。", ""])
-    descriptions = dict(threads="线程数", mafft="MAFFT 比对策略", trim="trimAl 修剪策略",
+    descriptions = dict(mafft_threads="MAFFT 计算线程数",
+        mafft_iter_threads="MAFFT 迭代优化线程数（0 = 禁用该阶段多线程）",
+        iqtree_threads="IQ-TREE 建树线程数", mafft="MAFFT 比对策略", trim="trimAl 修剪策略",
         model="IQ-TREE 模型参数（MFP 表示自动选模，不是最终模型）",
         ufboot="UFBoot 重复次数", sh_alrt="SH-aLRT 重复次数", bnni="UFBoot NNI 优化",
         seed="IQ-TREE 随机种子", requested_outgroup="请求的外群（空表示未指定）",
@@ -450,6 +454,7 @@ def write_readme(outdir, name, manifest):
         if match:
             model = match.group(1)
     lines.extend(["- 最终选定模型：" + (md_cell(model) if model else "未自动提取；如已生成 .iqtree，请以其中的模型报告为准。"),
+                  "- MAFFT_ITER_THREADS = 0 对应 MAFFT 的 --threadit 0，可提高比对可重复性；并不保证所有序列都能通过修剪质控或最终树一定可靠。",
                   "- 实际调用的外部软件命令保存在 manifest.json 与日志中（仅用于追溯，不是脚本参数入口）。", "",
                   "## 3. 分析过程与质控结果", "",
                   "蛋白质 FASTA 清洗 → MAFFT 多序列比对 → trimAl 修剪（none 时保留全长比对）→ "
@@ -538,8 +543,12 @@ def write_readme(outdir, name, manifest):
 def validate_config():
     if len(sys.argv) != 1:
         raise ValueError("不接受命令行参数；请直接修改脚本顶部参数区后运行 python scripts/12_build_gene_tree.py")
-    if not isinstance(THREADS, int) or THREADS < 1:
-        raise ValueError("THREADS 必须为正整数")
+    if type(MAFFT_THREADS) is not int or MAFFT_THREADS < 1:
+        raise ValueError("MAFFT_THREADS 必须为正整数")
+    if type(MAFFT_ITER_THREADS) is not int or MAFFT_ITER_THREADS < 0:
+        raise ValueError("MAFFT_ITER_THREADS 必须为非负整数（0 = 禁用迭代优化阶段的多线程）")
+    if type(IQTREE_THREADS) is not int or IQTREE_THREADS < 1:
+        raise ValueError("IQTREE_THREADS 必须为正整数")
     if MAFFT_STRATEGY not in ("einsi", "linsi", "ginsi", "auto"):
         raise ValueError("MAFFT_STRATEGY 不合法")
     if TRIM_METHOD not in ("automated1", "gappyout", "strict", "none"):
@@ -573,7 +582,8 @@ def main():
         "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "input": str(input_path), "input_sha256": None,
         "output": str(outdir), "python": sys.version.split()[0],
-        "settings": dict(threads=THREADS, mafft=MAFFT_STRATEGY, trim=TRIM_METHOD,
+        "settings": dict(mafft_threads=MAFFT_THREADS, mafft_iter_threads=MAFFT_ITER_THREADS,
+                         iqtree_threads=IQTREE_THREADS, mafft=MAFFT_STRATEGY, trim=TRIM_METHOD,
                          model=IQTREE_MODEL, ufboot=UFBOOT, sh_alrt=SH_ALRT, bnni=BNNI,
                          seed=SEED, requested_outgroup=OUTGROUP, qc_only=QC_ONLY,
                          warn_short_aa=WARN_SHORT_AA, warn_gap_percent=WARN_GAP_PERCENT,
@@ -625,7 +635,8 @@ def main():
             aln_path = outdir / (name + ".aln.faa")
             trim_path = outdir / (name + ".trim.faa")
             manifest["stage"] = "mafft"
-            run_cmd([bins["mafft"], "--amino", "--thread", str(THREADS),
+            run_cmd([bins["mafft"], "--amino", "--thread", str(MAFFT_THREADS),
+                     "--threadit", str(MAFFT_ITER_THREADS),
                      *strategy_flags[MAFFT_STRATEGY], str(clean_path)], commands, aln_path)
             aln = alignment_records(aln_path, ids)
             validate_mafft(clean, aln)
@@ -645,7 +656,7 @@ def main():
             prefix = outdir / name
             command = [bins["iqtree"], "-s", str(trim_path), "-st", "AA",
                        "-m", IQTREE_MODEL, "-B", str(UFBOOT), "-alrt", str(SH_ALRT),
-                       "-T", str(THREADS), "-seed", str(SEED),
+                       "-T", str(IQTREE_THREADS), "-seed", str(SEED),
                        "-keep-ident", "-pre", str(prefix)]
             if BNNI:
                 command.append("-bnni")
